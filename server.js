@@ -1,9 +1,22 @@
 require("dotenv").config();
 const express = require("express"), mongoose = require("mongoose"), bcrypt = require("bcryptjs"), jwt = require("jsonwebtoken");
 const User = require("./models/User"), Request = require("./models/Request"), Attachment = require("./models/Attachment"), Notification = require("./models/Notification");
-const { MONGODB_URI, JWT_SECRET = "dev-secret", PORT = 3000 } = process.env;
+const nodemailer = require("nodemailer");
+const { MONGODB_URI, JWT_SECRET = "dev-secret", PORT = 3000, SMTP_HOST, SMTP_PORT = 587, SMTP_USER, SMTP_PASS, MAIL_FROM, APP_URL = "http://localhost:3000" } = process.env;
 const config = require("./config");
 const DEPTS = config.colleges.flatMap(c => c.departments.map(d => `${c.code} - ${d}`));
+// ---- email (optional: works only when SMTP settings are in .env) ----
+const mailer = SMTP_HOST && SMTP_USER && SMTP_PASS
+  ? nodemailer.createTransport({ host: SMTP_HOST, port: Number(SMTP_PORT), secure: Number(SMTP_PORT) === 465, auth: { user: SMTP_USER, pass: SMTP_PASS } })
+  : null;
+if (!mailer) console.log("Email is OFF: add SMTP_HOST, SMTP_USER and SMTP_PASS to .env to send email notifications.");
+const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+const sendMail = async (to, subject, text) => {
+  if (!mailer || !to) return;
+  await mailer.sendMail({ from: MAIL_FROM || SMTP_USER, to, subject,
+    text: `${text}\n\nOpen the Make-up Class System: ${APP_URL}`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:520px"><h3 style="color:#1b3a8a">USTP Make-up Class System</h3><p>${esc(text)}</p><p><a href="${APP_URL}">Open the system</a></p></div>` });
+};
 const app = express(); app.use(express.json({ limit: "20mb" })); app.use(express.static("public"));
 const wrap = fn => (req, res, next) => fn(req, res, next).catch(e => { console.error(e); res.status(500).json({ error: "Server error" }); });
 
@@ -23,7 +36,20 @@ const scope = u => {
 const inScope = (u, r) => Object.entries(scope(u)).every(([k, v]) => r[k] === v);
 
 const ALLOWED = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
-const notify = (user, request, text) => Notification.create({ user, request, text });
+const notify = async (user, request, text) => {
+  await Notification.create({ user, request, text });
+  try { // also send an email when the user has one (a mail failure never blocks the request)
+    const u = await User.findById(user).select("email");
+    if (u && u.email) sendMail(u.email, `Make-up Class System: ${text.length > 70 ? text.slice(0, 67) + "..." : text}`, text).catch(e => console.error("Email failed:", e.message));
+  } catch (e) { console.error("Email lookup failed:", e.message); }
+};
+// Notify every approver (of the given role) whose campus/department matches the request
+const notifyRole = async (role, r, text) => {
+  const q = { role, $and: [{ $or: [{ campus: "" }, { campus: r.campus }] }] };
+  if (role !== "dean") q.$and.push({ $or: [{ dept: "" }, { dept: r.dept }] });
+  const users = await User.find(q);
+  await Promise.all(users.map(u => notify(u._id, r._id, text)));
+};
 const parseFiles = list => {
   const files = Array.isArray(list) ? list : [];
   if (!files.length) return { error: "Attach at least one file (photo or PDF)" };
@@ -46,6 +72,23 @@ app.post("/api/login", wrap(async (req, res) => {
   res.json({ token: jwt.sign({ id: u.id }, JWT_SECRET, { expiresIn: "8h" }), user: u });
 }));
 app.get("/api/me", auth, (req, res) => res.json(req.user));
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+app.patch("/api/me/email", auth, wrap(async (req, res) => {
+  const email = String(req.body.email || "").trim().toLowerCase();
+  if (email && !EMAIL_RE.test(email)) return res.status(400).json({ error: "Enter a valid email address" });
+  req.user.email = email; await req.user.save(); res.json(req.user);
+}));
+app.post("/api/me/test-email", auth, wrap(async (req, res) => {
+  if (!mailer) return res.status(400).json({ error: "Email is not set up on the server. Add the SMTP settings to .env and restart." });
+  if (!req.user.email) return res.status(400).json({ error: "Add your email first" });
+  try { await sendMail(req.user.email, "Make-up Class System: test email", "This is a test email. Your email notifications are working."); res.json({ ok: 1 }); }
+  catch (e) { res.status(500).json({ error: "Could not send: " + e.message }); }
+}));
+app.patch("/api/users/:id/email", auth, admin, wrap(async (req, res) => {
+  const email = String(req.body.email || "").trim().toLowerCase();
+  if (email && !EMAIL_RE.test(email)) return res.status(400).json({ error: "Enter a valid email address" });
+  await User.findByIdAndUpdate(req.params.id, { email }); res.json({ ok: 1 });
+}));
 
 // ---- requests ----
 app.get("/api/requests", auth, wrap(async (req, res) => {
@@ -74,7 +117,9 @@ app.post("/api/requests", auth, wrap(async (req, res) => {
     const a = await Attachment.create({ request: r._id, owner: req.user._id, name: x.name, mime: x.mime, size: x.buf.length, data: x.buf });
     r.proofs.push({ file: a._id, name: x.name, mime: x.mime, size: x.buf.length });
   }
-  res.json(await r.save());
+  const created = await r.save();
+  await notifyRole("head", created, `📥 New make-up class request from ${created.faculty}: ${created.subject} (${created.program}). Waiting for your recommendation.`);
+  res.json(created);
 }));
 const RULES = {
   recommend: { role: "head", from: "submitted", to: "recommended", text: "Dept Head checked details and recommended approval" },
@@ -115,6 +160,8 @@ app.post("/api/requests/:id/:action", auth, wrap(async (req, res) => {
     informed: `🔔 Reminder: your make-up class for ${label} is APPROVED. Please inform your students and conduct it as scheduled.`
   }[a];
   if (msg) await notify(r.owner, r._id, msg);
+  const next = { recommend: ["incharge", "endorsement"], endorse: ["dean", "approval"] }[a];
+  if (next) await notifyRole(next[0], r, `📥 A make-up class request from ${r.faculty}: ${label} is waiting for your ${next[1]}.`);
   res.json(saved);
 }));
 
@@ -137,8 +184,9 @@ app.get("/api/users", auth, admin, wrap(async (req, res) => res.json(await User.
 app.post("/api/users", auth, admin, wrap(async (req, res) => {
   const b = req.body; if (!b.username || !b.password || !b.name) return res.status(400).json({ error: "Name, username, password required" });
   if ((b.campus && !config.campuses.includes(b.campus)) || (b.dept && !DEPTS.includes(b.dept))) return res.status(400).json({ error: "Invalid campus or department" });
+  if (b.email && !EMAIL_RE.test(String(b.email).trim())) return res.status(400).json({ error: "Enter a valid email address" });
   if (await User.exists({ username: b.username })) return res.status(400).json({ error: "Username taken" });
-  await User.create({ username: b.username, name: b.name, role: b.role || "faculty", campus: b.campus || "", dept: b.dept || "", pw: await bcrypt.hash(b.password, 10) });
+  await User.create({ username: b.username, name: b.name, role: b.role || "faculty", campus: b.campus || "", dept: b.dept || "", email: String(b.email || "").trim().toLowerCase(), pw: await bcrypt.hash(b.password, 10) });
   res.json({ ok: 1 });
 }));
 app.delete("/api/users/:id", auth, admin, wrap(async (req, res) => {
